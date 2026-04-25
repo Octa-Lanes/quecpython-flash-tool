@@ -14,6 +14,7 @@
  *   run     -p <port> <file>   Execute a local Python file on device
  *   ls      -p <port> [dir]    List files on device filesystem
  *   clean   -p <port> [files]  Delete files from device
+ *   stop    -p <port>           Stop a running QuecPython application (multi-strategy)
  *   at      -p <port> <cmd>    Send a raw AT command
  *   init                       Create a starter quecpython.json config in current dir
  *
@@ -377,6 +378,115 @@ async function withRepl(portPath, baudRate, fn) {
 
 function printRule(char = '─', len = 58) { console.log(char.repeat(len)); }
 
+// ─── AT-port file upload (AT+QFUPL) ──────────────────────────────────────
+//
+// Uploads files directly via the AT command port using Quectel's AT+QFUPL
+// command. This bypasses the Python REPL entirely — use when the running
+// application cannot be interrupted (e.g. stuck in utime.sleep loop).
+//
+// Flow:
+//   1. AT+QFUPL="<remote_path>",<size>,60  → device replies "CONNECT"
+//   2. Send raw file bytes
+//   3. Device replies +QFUPL: <bytes>,<checksum>
+//   4. Repeat for each file, then restart with AT+QRST=1
+
+async function uploadViaAt(opts) {
+  const cfg       = loadConfig();
+  const portPath  = opts.port || cfg.port;
+  const baudRate  = parseInt(opts.baud || cfg.baud || DEFAULT_BAUD, 10);
+  const remoteDir = opts.dir || cfg.remote_dir || DEFAULT_REMOTE_DIR;
+  const files     = resolveFiles(opts.files, cfg);
+
+  if (!portPath) { console.error('Error: --port is required (use the AT port, e.g. COM10)'); process.exitCode = 1; return; }
+  if (files.length === 0) { console.error('No files to upload.'); process.exitCode = 1; return; }
+
+  console.log('Uploading via AT+QFUPL on ' + portPath + ' (bypasses REPL)\n');
+
+  let port;
+  try {
+    port = new SerialPort({ path: portPath, baudRate, autoOpen: false });
+    let buf = '';
+    port.on('data', chunk => { buf += chunk.toString('binary'); });
+    await new Promise((res, rej) => port.open(e => e ? rej(e) : res()));
+
+    const writeRaw = data => new Promise((res, rej) =>
+      port.write(data, e => e ? rej(e) : port.drain(res))
+    );
+    const waitFor = (pattern, timeoutMs) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Timeout waiting for "' + pattern + '". Got: ' + JSON.stringify(buf.slice(-120)))), timeoutMs);
+      const check = setInterval(() => {
+        if (buf.includes(pattern)) { clearTimeout(t); clearInterval(check); resolve(buf); }
+      }, 50);
+    });
+    const sendAt = async (cmd, waitToken = 'OK', timeoutMs = 5000) => {
+      buf = '';
+      await writeRaw(cmd + '\r\n');
+      return waitFor(waitToken, timeoutMs).catch(() => buf);
+    };
+
+    // Verify AT port is responsive
+    const atResp = await sendAt('AT');
+    if (!atResp.includes('OK')) {
+      throw new Error('AT port not responding. Ensure --port is the AT port (e.g. COM10), not the REPL port.');
+    }
+
+    let allOk = true;
+    for (const localPath of files) {
+      if (!fs.existsSync(localPath)) { console.log('  Skipping ' + path.basename(localPath) + ' (not found)'); continue; }
+      const content    = fs.readFileSync(localPath);
+      const remotePath = remoteDir + path.basename(localPath);
+      const label      = path.basename(localPath);
+
+      process.stdout.write('  ' + label + ' (' + content.length + ' B)... ');
+
+      // Delete existing file (ignore errors)
+      await sendAt('AT+QFDEL="' + remotePath + '"').catch(() => {});
+      await sleep(300);
+
+      // Initiate upload: AT+QFUPL="path",size,timeout_seconds
+      buf = '';
+      await writeRaw('AT+QFUPL="' + remotePath + '",' + content.length + ',60\r\n');
+      let connectResp;
+      try { connectResp = await waitFor('CONNECT', 8000); }
+      catch (e) { process.stdout.write('FAIL (no CONNECT: ' + e.message + ')\n'); allOk = false; continue; }
+
+      // Send file content as raw bytes
+      await writeRaw(content);
+
+      // Wait for upload confirmation: +QFUPL: <bytes>,<checksum>
+      let result;
+      try { result = await waitFor('+QFUPL:', 30000); }
+      catch (e) { process.stdout.write('FAIL (no confirmation: ' + e.message + ')\n'); allOk = false; continue; }
+
+      const match   = result.match(/\+QFUPL:\s*(\d+)/);
+      const written = match ? parseInt(match[1], 10) : -1;
+
+      if (written === content.length) {
+        process.stdout.write('OK\n');
+      } else {
+        process.stdout.write('MISMATCH (wrote ' + written + ' of ' + content.length + ')\n');
+        allOk = false;
+      }
+      await sleep(200);
+    }
+
+    if (allOk) {
+      console.log('\nAll files uploaded. Restarting device...');
+      await sendAt('AT+QRST=1', 'OK', 3000).catch(() => {});
+      console.log('Done. Wait ~10 s then run: node flash-tool.js test -p <REPL_PORT>');
+    } else {
+      console.log('\nSome files failed. Check AT port and retry.');
+      process.exitCode = 1;
+    }
+
+  } catch (e) {
+    console.error('\nAT upload failed: ' + e.message);
+    process.exitCode = 1;
+  } finally {
+    if (port && port.isOpen) port.close();
+  }
+}
+
 // ─── CLI ──────────────────────────────────────────────────────────────────
 
 program
@@ -437,11 +547,13 @@ program
 program
   .command('upload')
   .description('Upload Python files to the device')
-  .option('-p, --port <path>',    'Serial port (REPL port)')
+  .option('-p, --port <path>',    'Serial port — REPL port normally, AT port when --via-at')
   .option('-b, --baud <rate>',    'Baud rate', String(DEFAULT_BAUD))
   .option('-d, --dir <dir>',      'Remote directory on device (overrides config)')
   .option('-f, --files <f...>',   'Specific local files to upload')
+  .option('--via-at',             'Upload via AT+QFUPL (AT port, bypasses REPL — use when app is stuck)')
   .action(async opts => {
+    if (opts.viaAt) { await uploadViaAt(opts); return; }
     const cfg        = loadConfig();
     const portPath   = opts.port   || cfg.port;
     const baudRate   = parseInt(opts.baud || cfg.baud || DEFAULT_BAUD, 10);
@@ -680,6 +792,205 @@ program
         await repl.exitRawRepl();
       });
     } catch (e) { console.error('Clean failed: ' + e.message); process.exitCode = 1; }
+  });
+
+// ── stop ──────────────────────────────────────────────────────────────────
+//
+// Stops a running QuecPython application using three escalating strategies:
+//
+//  Strategy 1 — Rapid Ctrl+C burst (REPL port)
+//    Sends \x03 every 50 ms for up to 6 seconds, watching for >>> prompt.
+//    Works when Python is executing opcodes (NOT during utime.sleep).
+//
+//  Strategy 2 — Raw REPL soft-reset (REPL port)
+//    Sends Ctrl+A (enter raw REPL) then Ctrl+D (soft reset).
+//    Ctrl+A is handled at a lower level than KeyboardInterrupt and can
+//    interrupt even during sleep on some QuecPython builds.
+//
+//  Strategy 3 — AT command stop (AT port, if provided via --at-port)
+//    Tries AT+QPYEND and AT+QPYRUN=0 which exist in some firmware versions.
+//    Falls back gracefully if not supported.
+
+program
+  .command('stop')
+  .description('Stop a running QuecPython application and return to REPL')
+  .requiredOption('-p, --port <path>', 'Serial REPL port (e.g. COM13)')
+  .option('-a, --at-port <path>',     'AT command port for fallback (e.g. COM10)')
+  .option('-b, --baud <rate>',        'Baud rate', String(DEFAULT_BAUD))
+  .action(async opts => {
+    const cfg      = loadConfig();
+    const portPath = opts.port || cfg.port;
+    const atPort   = opts.atPort || null;
+    const baudRate = parseInt(opts.baud || cfg.baud || DEFAULT_BAUD, 10);
+
+    if (!portPath) { console.error('Error: --port is required'); process.exitCode = 1; return; }
+
+    let port;
+    try {
+      port = new SerialPort({ path: portPath, baudRate, autoOpen: false });
+      let buf = '';
+      port.on('data', chunk => { buf += chunk.toString('binary'); });
+      await new Promise((res, rej) => port.open(e => e ? rej(e) : res()));
+      console.log('Opened ' + portPath);
+
+      const hasPrompt = () =>
+        buf.endsWith('>>> ') || buf.includes('\n>>> ') ||
+        buf.includes('\r\n>>> ') || buf.endsWith('>');
+
+      const writeRaw = data => new Promise((res, rej) =>
+        port.write(data, e => e ? rej(e) : port.drain(res))
+      );
+
+      const waitPrompt = ms => new Promise(resolve => {
+        const deadline = Date.now() + ms;
+        const check = () => {
+          if (hasPrompt()) { resolve(true); return; }
+          if (Date.now() >= deadline) { resolve(false); return; }
+          setTimeout(check, 30);
+        };
+        check();
+      });
+
+      // ── Strategy 1: Rapid Ctrl+C burst ──────────────────────────────────
+      console.log('\nStrategy 1: Rapid Ctrl+C burst (6 s)...');
+      buf = '';
+      const burst = Date.now() + 6000;
+      while (Date.now() < burst) {
+        await writeRaw('\x03');
+        await sleep(50);
+        if (hasPrompt()) break;
+      }
+      if (hasPrompt()) {
+        console.log('  SUCCESS — >>> prompt received');
+        port.close();
+        return;
+      }
+      console.log('  No response.');
+
+      // ── Strategy 2: Raw REPL soft-reset (Ctrl+A then Ctrl+D) ────────────
+      console.log('\nStrategy 2: Raw REPL soft-reset (Ctrl+A + Ctrl+D)...');
+      buf = '';
+      // Send Ctrl+A to enter raw REPL (handled at lower level than KeyboardInterrupt)
+      for (let i = 0; i < 5; i++) {
+        await writeRaw('\x03');  // interrupt first
+        await sleep(80);
+        await writeRaw('\x01');  // enter raw REPL
+        await sleep(80);
+      }
+      const gotRaw = await waitPrompt(3000);
+      if (gotRaw) {
+        // Now send Ctrl+D for soft reset
+        buf = '';
+        await writeRaw('\x04');
+        const gotReset = await waitPrompt(4000);
+        if (gotReset) {
+          console.log('  SUCCESS — soft reset via raw REPL');
+          port.close();
+          return;
+        }
+      }
+      // Try Ctrl+B exit as last resort
+      buf = '';
+      await writeRaw('\x02');
+      if (await waitPrompt(2000)) {
+        console.log('  SUCCESS — exited raw REPL mode');
+        port.close();
+        return;
+      }
+      console.log('  No response.');
+
+      // ── Strategy 3: AT command stop (requires --at-port) ────────────────
+      if (atPort) {
+        console.log('\nStrategy 3: AT commands on ' + atPort + '...');
+        const atCmds = ['AT+QPYEND', 'AT+QPYRUN=0', 'AT+CFUN=1,1'];
+        for (const cmd of atCmds) {
+          try {
+            const ap = new SerialPort({ path: atPort, baudRate });
+            let atBuf = '';
+            ap.on('data', d => { atBuf += d.toString(); process.stdout.write(d.toString()); });
+            await sleep(300);
+            ap.write(cmd + '\r\n');
+            await sleep(2000);
+            ap.close();
+            // After AT command, retry REPL
+            buf = '';
+            await writeRaw('\x03');
+            await sleep(500);
+            if (hasPrompt()) {
+              console.log('  SUCCESS after ' + cmd);
+              port.close();
+              return;
+            }
+          } catch (e) {
+            console.log('  ' + cmd + ' error: ' + e.message);
+          }
+        }
+        console.log('  AT commands did not unlock REPL.');
+      }
+
+      // ── Strategy 4: AT+CFUN=1,1 reset + timed upload ───────────────────
+      //
+      // AT+CFUN=1,1 does a full modem reset via AT port. After ~10 s the USB
+      // re-enumerates and QuecPython starts — there is a brief window before
+      // main.py's while-True establishes where the raw REPL is accessible.
+      if (atPort) {
+        console.log('\nStrategy 4: AT+CFUN=1,1 reset + timed REPL upload...');
+        let resetOk = false;
+        try {
+          const ap = new SerialPort({ path: atPort, baudRate, autoOpen: false });
+          let atBuf = '';
+          ap.on('data', d => { atBuf += d.toString(); });
+          await new Promise((r, e) => ap.open(err => err ? e(err) : r()));
+          await sleep(300);
+          ap.write('AT+CFUN=1,1\r\n');
+          await sleep(1500);
+          resetOk = atBuf.includes('OK');
+          ap.close();
+        } catch (e) { console.log('  AT port error: ' + e.message); }
+
+        if (!resetOk) {
+          console.log('  AT+CFUN=1,1 failed or no response.');
+        } else {
+          console.log('  Reset sent. Waiting 10 s for USB + QuecPython boot...');
+          await sleep(10000);
+          let replReady = false;
+          for (let i = 0; i < 15 && !replReady; i++) {
+            try {
+              const rp = new ReplClient(portPath, baudRate);
+              await rp.open();
+              await sleep(200);
+              if (await rp.enterRawRepl()) {
+                await rp.exitRawRepl();
+                await rp.close();
+                replReady = true;
+              } else { await rp.close(); }
+            } catch (_) {}
+            if (!replReady) await sleep(1000);
+          }
+          if (replReady) {
+            console.log('\n  SUCCESS — REPL accessible after AT reset.');
+            console.log('  Run: node flash-tool.js upload -p ' + portPath);
+            port.close();
+            return;
+          }
+          console.log('  REPL not available after AT reset.');
+        }
+      }
+
+      // ── All strategies exhausted ─────────────────────────────────────────
+      console.log('\nAll strategies exhausted.');
+      console.log('  Confirmed working recovery: AT+CFUN=1,1 reset + timed upload:');
+      console.log('    node flash-tool.js at -p COM11 "AT+CFUN=1,1" && sleep 10 &&');
+      console.log('    node flash-tool.js upload -p ' + portPath);
+      console.log('  Or press RESET button then immediately run upload.');
+      process.exitCode = 1;
+
+    } catch (e) {
+      console.error('stop failed: ' + e.message);
+      process.exitCode = 1;
+    } finally {
+      if (port && port.isOpen) port.close();
+    }
   });
 
 // ── at ────────────────────────────────────────────────────────────────────
