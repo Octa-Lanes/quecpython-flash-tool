@@ -7,7 +7,7 @@ General-purpose CLI for flashing and testing QuecPython firmware on Quectel LTE 
 | File | Purpose |
 |------|---------|
 | `flash-tool.js` | Node.js CLI — upload, test, run, ls, clean |
-| `.claude/skills/quecpython.md` | Claude Code `/quecpython` skill |
+| `.claude/commands/quecpython.md` | Claude Code `/quecpython` slash command |
 | `package.json` | Node.js dependencies |
 
 ## Requirements
@@ -125,23 +125,23 @@ The bundled skill adds a `/quecpython` slash command to Claude Code that automat
 
 ### Install the skill globally
 
-Copy the skill file to your Claude Code global skills directory:
+Copy the command file to your Claude Code global commands directory:
 
 **macOS / Linux:**
 ```bash
-mkdir -p ~/.claude/skills
-cp .claude/skills/quecpython.md ~/.claude/skills/
+mkdir -p ~/.claude/commands
+cp .claude/commands/quecpython.md ~/.claude/commands/
 ```
 
 **Windows:**
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\skills"
-Copy-Item ".claude\skills\quecpython.md" "$env:USERPROFILE\.claude\skills\"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\commands"
+Copy-Item ".claude\commands\quecpython.md" "$env:USERPROFILE\.claude\commands\"
 ```
 
-### Install the skill per-project
+### Install per-project only
 
-Copy `.claude/skills/quecpython.md` into your QuecPython project's `.claude/skills/` folder. The skill will be available only in that project.
+Copy `.claude/commands/quecpython.md` into your QuecPython project's `.claude/commands/` folder. The command will be available only in that project.
 
 ### Using the skill
 
