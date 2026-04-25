@@ -1,0 +1,8 @@
+node_modules/
+npm-debug.log*
+*.zip
+*.bin
+diag.py
+_test_*.py
+.DS_Store
+Thumbs.db

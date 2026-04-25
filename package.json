@@ -1,0 +1,33 @@
+{
+  "name": "quecpython-flash-tool",
+  "version": "2.0.0",
+  "description": "General-purpose QuecPython flash & test CLI for Quectel LTE modules, with a Claude Code skill for AI-assisted firmware development",
+  "main": "flash-tool.js",
+  "bin": {
+    "quecpython-tool": "./flash-tool.js"
+  },
+  "scripts": {
+    "detect": "node flash-tool.js detect",
+    "upload": "node flash-tool.js upload",
+    "test:device": "node flash-tool.js test"
+  },
+  "keywords": [
+    "quectel",
+    "quecpython",
+    "micropython",
+    "iot",
+    "lte",
+    "ec800m",
+    "ec200",
+    "ec600",
+    "firmware",
+    "flash",
+    "claude-code"
+  ],
+  "author": "Octa-Lanes",
+  "license": "MIT",
+  "dependencies": {
+    "commander": "^12.1.0",
+    "serialport": "^12.0.0"
+  }
+}
